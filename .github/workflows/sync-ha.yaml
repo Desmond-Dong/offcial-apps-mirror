@@ -2,13 +2,16 @@
 name: Sync images (HA system)
 
 # Mirrors the container images referenced by the Home Assistant version
-# manifest (https://version.home-assistant.io/stable.json) into the HK
-# registry. Everything except the supervisor (core, cli, audio, dns,
-# observer, multicast) is pulled from ghcr.io/home-assistant into the
-# ha-mirror namespace. The supervisor is deliberately NOT taken from
-# home-assistant upstream: it comes from the ha-china organization on
-# ghcr.io and lands in the ha-china namespace of the HK registry.
-# Only images are synced; nothing is committed to this repository.
+# manifests into the HK registry. Version tags are the UNION of both
+# manifests so HA installs reading either one find every tag in the mirror:
+# https://version.home-assistant.io/stable.json and
+# https://version.hasscn.top/stable.json (only version numbers are taken
+# from the hasscn manifest, never image locations). Everything except the
+# supervisor (core, cli, audio, dns, observer, multicast) is pulled from
+# ghcr.io/home-assistant into the ha-mirror namespace. The supervisor is
+# deliberately NOT taken from home-assistant upstream: it comes from the
+# ha-china organization on ghcr.io and lands in the ha-china namespace of
+# the HK registry. Only images are synced; nothing is committed here.
 
 # yamllint disable-line rule:truthy
 on:
@@ -31,6 +34,9 @@ concurrency:
 
 env:
   STABLE_URL: https://version.home-assistant.io/stable.json
+  # second version source: its numbers can lag behind (or pin back) upstream
+  # and those tags must exist in the mirror as well
+  HASSCN_STABLE_URL: https://version.hasscn.top/stable.json
   # The HK personal registry (hkccr.ccs.tencentyun.com) hosts the HA
   # images; same account credentials as the other sync workflows. Keeping
   # the env name ACR_REGISTRY keeps the job scripts identical to them.
@@ -43,21 +49,36 @@ jobs:
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
     steps:
-      - name: Fetch upstream stable.json
+      - name: Fetch version manifests
         run: |
           set -euo pipefail
-          # retry: a transient failure here must not fail the whole run
-          attempt=1
-          while [ "${attempt}" -le 3 ]; do
-            if curl -fsSL --retry 3 "${STABLE_URL}" -o stable.upstream.json; then
-              break
-            fi
-            attempt=$((attempt + 1))
-            sleep 10
-          done
+          fetch_json() {
+            # retry: a transient failure here must not fail the whole run
+            local url="$1" out="$2" attempt=1
+            while [ "${attempt}" -le 3 ]; do
+              if curl -fsSL --retry 3 "${url}" -o "${out}"; then
+                return 0
+              fi
+              attempt=$((attempt + 1))
+              sleep 10
+            done
+            return 1
+          }
+          fetch_json "${STABLE_URL}" stable.upstream.json
           [ -s stable.upstream.json ]
           jq -e '.supervisor and .images.core and .homeassistant' stable.upstream.json > /dev/null
           echo "upstream supervisor=$(jq -r .supervisor stable.upstream.json) core=$(jq -r '.homeassistant.default' stable.upstream.json)"
+          # the hasscn manifest is a second version source only: if it is
+          # unreachable or malformed, fall back to the upstream numbers so a
+          # hasscn outage cannot stall the sync
+          if fetch_json "${HASSCN_STABLE_URL}" stable.hasscn.json \
+            && [ -s stable.hasscn.json ] \
+            && jq -e '.supervisor and .homeassistant' stable.hasscn.json > /dev/null; then
+            echo "hasscn supervisor=$(jq -r .supervisor stable.hasscn.json) core=$(jq -r '.homeassistant.default' stable.hasscn.json)"
+          else
+            echo "::warning::hasscn manifest unavailable or malformed, syncing upstream versions only"
+            cp stable.upstream.json stable.hasscn.json
+          fi
 
       - name: Build sync list
         id: list
@@ -116,34 +137,43 @@ jobs:
           rows=()
           # supervisor: pulled from the ha-china organization on ghcr.io (a
           # community rebuild, NOT home-assistant's own supervisor image) and
-          # kept in the ha-china namespace, mirroring the source layout
-          sup_ver="$(jq -r .supervisor stable.upstream.json)"
-          for arch in ${ARCHES}; do
-            name="${arch}-hassio-supervisor"
-            if registry_ok ghcr.io "ha-china/${name}" "${sup_ver}"; then
-              rows+=("${name}"$'\t'"${sup_ver}"$'\t'"ghcr.io/ha-china/${name}"$'\t'"ha-china")
-            else
-              echo "::notice::supervisor ${name}:${sup_ver} not on ghcr.io/ha-china, skipping"
-            fi
-          done
-          # supervisor-side components: one image per architecture; retired
-          # architectures (armhf/armv7/i386) have no image for current
-          # versions and are dropped here instead of generating empty jobs
-          for comp in cli audio dns observer multicast; do
-            ver="$(jq -r ".${comp}" stable.upstream.json)"
+          # kept in the ha-china namespace, mirroring the source layout.
+          # Version tags are the union of both manifests.
+          for sup_ver in $(printf '%s\n%s\n' \
+              "$(jq -r .supervisor stable.upstream.json)" \
+              "$(jq -r .supervisor stable.hasscn.json)" | awk 'NF' | sort -u); do
             for arch in ${ARCHES}; do
-              name="${arch}-hassio-${comp}"
-              if registry_ok ghcr.io "home-assistant/${name}" "${ver}"; then
-                rows+=("${name}"$'\t'"${ver}"$'\t'"ghcr.io/home-assistant/${name}"$'\t'"ha-mirror")
+              name="${arch}-hassio-supervisor"
+              if registry_ok ghcr.io "ha-china/${name}" "${sup_ver}"; then
+                rows+=("${name}"$'\t'"${sup_ver}"$'\t'"ghcr.io/ha-china/${name}"$'\t'"ha-china")
               else
-                echo "::notice::${name}:${ver} not on ghcr.io, skipping"
+                echo "::notice::supervisor ${name}:${sup_ver} not on ghcr.io/ha-china, skipping"
               fi
             done
           done
-          # core: one image per HAOS machine, version from its own entry
-          # (32-bit machines stay on their last 2025.11.3 release; machines
-          # whose per-machine images upstream stopped publishing, e.g.
-          # intel-nuc, are dropped)
+          # supervisor-side components: one image per architecture; retired
+          # architectures (armhf/armv7/i386) have no image for current
+          # versions and are dropped here instead of generating empty jobs.
+          # Version tags are the union of both manifests.
+          for comp in cli audio dns observer multicast; do
+            for ver in $(printf '%s\n%s\n' \
+                "$(jq -r ".${comp} // empty" stable.upstream.json)" \
+                "$(jq -r ".${comp} // empty" stable.hasscn.json)" | awk 'NF' | sort -u); do
+              for arch in ${ARCHES}; do
+                name="${arch}-hassio-${comp}"
+                if registry_ok ghcr.io "home-assistant/${name}" "${ver}"; then
+                  rows+=("${name}"$'\t'"${ver}"$'\t'"ghcr.io/home-assistant/${name}"$'\t'"ha-mirror")
+                else
+                  echo "::notice::${name}:${ver} not on ghcr.io, skipping"
+                fi
+              done
+            done
+          done
+          # core: one image per HAOS machine, version from its own entry;
+          # version tags are the union of both manifests. (32-bit machines
+          # stay on their last 2025.11.3 release; machines whose per-machine
+          # images upstream stopped publishing, e.g. intel-nuc, are dropped
+          # by the probe.)
           while IFS=$'\t' read -r machine ver; do
             [ -n "${machine}" ] || continue
             [ "${machine}" = "default" ] && continue
@@ -153,7 +183,12 @@ jobs:
             else
               echo "::notice::${name}:${ver} not on ghcr.io, skipping"
             fi
-          done < <(jq -r '.homeassistant | to_entries[] | "\(.key)\t\(.value)"' stable.upstream.json)
+          done < <(
+            {
+              jq -r '.homeassistant | to_entries[] | "\(.key)\t\(.value)"' stable.upstream.json
+              jq -r '.homeassistant | to_entries[] | "\(.key)\t\(.value)"' stable.hasscn.json
+            } | sort -u
+          )
 
           matrix="$(printf '%s\n' "${rows[@]}" | jq -c -R -s '
             split("\n")
