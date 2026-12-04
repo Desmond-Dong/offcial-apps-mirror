@@ -312,6 +312,24 @@ jobs:
             exit 0
           fi
 
+          # Per-arch HA images ship as an index whose single platform is not
+          # the amd64 runner host, so skopeo's automatic selection fails with
+          # "no image found in image index for architecture amd64". Pin the
+          # platform from the index (unknown/unknown attestation entries are
+          # skipped, TCR rejects them anyway); a plain manifest needs no
+          # override.
+          override=()
+          plats="$(jq -r '
+            (.manifests // [])[]?
+            | select((.platform.os // "") != "unknown" and (.platform.architecture // "") != "unknown")
+            | "\(.platform.os)\t\(.platform.architecture)\t\(.platform.variant // "")"' <<<"${src_raw}" | sort -u)"
+          if [ -n "${plats}" ]; then
+            IFS=$'\t' read -r pos parch pvariant <<<"$(head -n 1 <<<"${plats}")"
+            override=(--override-os "${pos}" --override-arch "${parch}")
+            [ -n "${pvariant}" ] && override+=(--override-variant "${pvariant}")
+            echo "pinned platform: ${pos}/${parch}${pvariant:+/${pvariant}}"
+          fi
+
           # Tencent TCR (personal edition) only accepts gzip-compressed docker
           # schema2 content, while upstream ships zstd-compressed OCI layers:
           # --format v2s2 --dest-compress-format gzip --dest-force-compress-format
@@ -324,6 +342,7 @@ jobs:
           while [ "${attempt}" -le 3 ]; do
             rm -rf "${stage}"
             if docker run --rm -v "${stage}:/stage" quay.io/skopeo/stable copy \
+                "${override[@]}" \
                 --src-no-creds \
                 "docker://${src}" "dir:/stage" \
               && docker run --rm -v "${stage}:/stage" quay.io/skopeo/stable copy \
