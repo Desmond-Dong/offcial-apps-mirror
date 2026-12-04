@@ -2,11 +2,12 @@
 name: Sync images (HA system)
 
 # Mirrors the container images referenced by the Home Assistant version
-# manifests into the HK registry. Version tags are the UNION of both
-# manifests so HA installs reading either one find every tag in the mirror:
-# https://version.home-assistant.io/stable.json and
-# https://version.hasscn.top/stable.json (only version numbers are taken
-# from the hasscn manifest, never image locations). Everything except the
+# manifests into the HK registry. Version tags are the UNION of all three
+# manifests so HA installs reading any of them find every tag in the mirror:
+# https://version.home-assistant.io/stable.json (also the fallback when an
+# optional manifest is unavailable), https://version.hasscn.top/stable.json
+# and https://version.home-assistant.io/beta.json (only version numbers are
+# taken from those two, never image locations). Everything except the
 # supervisor (core, cli, audio, dns, observer, multicast) is pulled from
 # ghcr.io/home-assistant into the ha-mirror namespace. The supervisor is
 # deliberately NOT taken from home-assistant upstream: it comes from the
@@ -37,6 +38,8 @@ env:
   # second version source: its numbers can lag behind (or pin back) upstream
   # and those tags must exist in the mirror as well
   HASSCN_STABLE_URL: https://version.hasscn.top/stable.json
+  # beta channel: pre-release versions land here before stable does
+  BETA_STABLE_URL: https://version.home-assistant.io/beta.json
   # The HK personal registry (hkccr.ccs.tencentyun.com) hosts the HA
   # images; same account credentials as the other sync workflows. Keeping
   # the env name ACR_REGISTRY keeps the job scripts identical to them.
@@ -68,17 +71,22 @@ jobs:
           [ -s stable.upstream.json ]
           jq -e '.supervisor and .images.core and .homeassistant' stable.upstream.json > /dev/null
           echo "upstream supervisor=$(jq -r .supervisor stable.upstream.json) core=$(jq -r '.homeassistant.default' stable.upstream.json)"
-          # the hasscn manifest is a second version source only: if it is
-          # unreachable or malformed, fall back to the upstream numbers so a
-          # hasscn outage cannot stall the sync
-          if fetch_json "${HASSCN_STABLE_URL}" stable.hasscn.json \
-            && [ -s stable.hasscn.json ] \
-            && jq -e '.supervisor and .homeassistant' stable.hasscn.json > /dev/null; then
-            echo "hasscn supervisor=$(jq -r .supervisor stable.hasscn.json) core=$(jq -r '.homeassistant.default' stable.hasscn.json)"
-          else
-            echo "::warning::hasscn manifest unavailable or malformed, syncing upstream versions only"
-            cp stable.upstream.json stable.hasscn.json
-          fi
+          # the hasscn and beta manifests are additional version sources
+          # only: if one is unreachable or malformed, fall back to the
+          # upstream numbers so an outage cannot stall the sync
+          fetch_optional() {
+            local url="$1" out="$2" label="$3"
+            if fetch_json "${url}" "${out}" \
+              && [ -s "${out}" ] \
+              && jq -e '.supervisor and .homeassistant' "${out}" > /dev/null; then
+              echo "${label} supervisor=$(jq -r .supervisor "${out}") core=$(jq -r '.homeassistant.default' "${out}")"
+            else
+              echo "::warning::${label} manifest unavailable or malformed, syncing upstream versions only"
+              cp stable.upstream.json "${out}"
+            fi
+          }
+          fetch_optional "${HASSCN_STABLE_URL}" stable.hasscn.json hasscn
+          fetch_optional "${BETA_STABLE_URL}" stable.beta.json beta
 
       - name: Build sync list
         id: list
@@ -134,14 +142,28 @@ jobs:
             return 0
           }
 
+          # union of a top-level version field across all version manifests
+          union_scalar() {
+            local field="$1" f
+            for f in stable.upstream.json stable.hasscn.json stable.beta.json; do
+              jq -r "${field} // empty" "${f}"
+            done | awk 'NF' | sort -u
+          }
+
+          # union of the per-machine core versions across all manifests
+          union_machine_versions() {
+            local f
+            for f in stable.upstream.json stable.hasscn.json stable.beta.json; do
+              jq -r '.homeassistant | to_entries[] | "\(.key)\t\(.value)"' "${f}"
+            done | sort -u
+          }
+
           rows=()
           # supervisor: pulled from the ha-china organization on ghcr.io (a
           # community rebuild, NOT home-assistant's own supervisor image) and
           # kept in the ha-china namespace, mirroring the source layout.
-          # Version tags are the union of both manifests.
-          for sup_ver in $(printf '%s\n%s\n' \
-              "$(jq -r .supervisor stable.upstream.json)" \
-              "$(jq -r .supervisor stable.hasscn.json)" | awk 'NF' | sort -u); do
+          # Version tags are the union of all version manifests.
+          for sup_ver in $(union_scalar .supervisor); do
             for arch in ${ARCHES}; do
               name="${arch}-hassio-supervisor"
               if registry_ok ghcr.io "ha-china/${name}" "${sup_ver}"; then
@@ -154,11 +176,9 @@ jobs:
           # supervisor-side components: one image per architecture; retired
           # architectures (armhf/armv7/i386) have no image for current
           # versions and are dropped here instead of generating empty jobs.
-          # Version tags are the union of both manifests.
+          # Version tags are the union of all version manifests.
           for comp in cli audio dns observer multicast; do
-            for ver in $(printf '%s\n%s\n' \
-                "$(jq -r ".${comp} // empty" stable.upstream.json)" \
-                "$(jq -r ".${comp} // empty" stable.hasscn.json)" | awk 'NF' | sort -u); do
+            for ver in $(union_scalar ".${comp}"); do
               for arch in ${ARCHES}; do
                 name="${arch}-hassio-${comp}"
                 if registry_ok ghcr.io "home-assistant/${name}" "${ver}"; then
@@ -170,7 +190,7 @@ jobs:
             done
           done
           # core: one image per HAOS machine, version from its own entry;
-          # version tags are the union of both manifests. (32-bit machines
+          # version tags are the union of all manifests. (32-bit machines
           # stay on their last 2025.11.3 release; machines whose per-machine
           # images upstream stopped publishing, e.g. intel-nuc, are dropped
           # by the probe.)
@@ -183,12 +203,7 @@ jobs:
             else
               echo "::notice::${name}:${ver} not on ghcr.io, skipping"
             fi
-          done < <(
-            {
-              jq -r '.homeassistant | to_entries[] | "\(.key)\t\(.value)"' stable.upstream.json
-              jq -r '.homeassistant | to_entries[] | "\(.key)\t\(.value)"' stable.hasscn.json
-            } | sort -u
-          )
+          done < <(union_machine_versions)
 
           matrix="$(printf '%s\n' "${rows[@]}" | jq -c -R -s '
             split("\n")
