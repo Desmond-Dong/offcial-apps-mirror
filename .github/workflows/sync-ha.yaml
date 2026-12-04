@@ -6,8 +6,8 @@ name: Sync images (HA system)
 # registry. Everything except the supervisor (core, cli, audio, dns,
 # observer, multicast) is pulled from ghcr.io/home-assistant into the
 # ha-mirror namespace. The supervisor is deliberately NOT taken from
-# home-assistant upstream: it comes from the ha-china namespace on
-# ghcr.hasscn.top and lands in the ha-china namespace of the HK registry.
+# home-assistant upstream: it comes from the ha-china organization on
+# ghcr.io and lands in the ha-china namespace of the HK registry.
 # Only images are synced; nothing is committed to this repository.
 
 # yamllint disable-line rule:truthy
@@ -31,9 +31,6 @@ concurrency:
 
 env:
   STABLE_URL: https://version.home-assistant.io/stable.json
-  # supervisor replacement source: hasscn.top ships its own supervisor
-  # builds under the ha-china namespace (public, anonymous pull)
-  HASSCN_REGISTRY: ghcr.hasscn.top
   # The HK personal registry (hkccr.ccs.tencentyun.com) hosts the HA
   # images; same account credentials as the other sync workflows. Keeping
   # the env name ACR_REGISTRY keeps the job scripts identical to them.
@@ -70,9 +67,10 @@ jobs:
 
           # 0 = tag exists, 1 = confirmed missing (404); every inconclusive
           # path (network error, unknown response, token failure) keeps the
-          # row so the sync job can re-check it. Handles both ghcr.io (401
-          # challenge + anonymous token) and ghcr.hasscn.top (no challenge,
-          # plain 200/404).
+          # row so the sync job can re-check it. Speaks the standard docker
+          # token auth flow (401 challenge + anonymous token, as ghcr.io
+          # uses); registries answering 200/404 without a challenge are
+          # handled too.
           registry_ok() {
             local host="$1" repo="$2" tag="$3" try hdr realm service query tok code
             hdr=""
@@ -116,15 +114,16 @@ jobs:
           }
 
           rows=()
-          # supervisor: replaced by hasscn.top's ha-china build, never the
-          # home-assistant upstream image
+          # supervisor: pulled from the ha-china organization on ghcr.io (a
+          # community rebuild, NOT home-assistant's own supervisor image) and
+          # kept in the ha-china namespace, mirroring the source layout
           sup_ver="$(jq -r .supervisor stable.upstream.json)"
           for arch in ${ARCHES}; do
             name="${arch}-hassio-supervisor"
-            if registry_ok "${HASSCN_REGISTRY}" "ha-china/${name}" "${sup_ver}"; then
-              rows+=("${name}"$'\t'"${sup_ver}"$'\t'"${HASSCN_REGISTRY}/ha-china/${name}"$'\t'"ha-china")
+            if registry_ok ghcr.io "ha-china/${name}" "${sup_ver}"; then
+              rows+=("${name}"$'\t'"${sup_ver}"$'\t'"ghcr.io/ha-china/${name}"$'\t'"ha-china")
             else
-              echo "::notice::supervisor ${name}:${sup_ver} not on ${HASSCN_REGISTRY}/ha-china, skipping"
+              echo "::notice::supervisor ${name}:${sup_ver} not on ghcr.io/ha-china, skipping"
             fi
           done
           # supervisor-side components: one image per architecture; retired
@@ -335,8 +334,8 @@ jobs:
           # --format v2s2 --dest-compress-format gzip --dest-force-compress-format
           # converts on the fly.
           # Two-phase copy: pull to local disk first, then push the local copy
-          # so the slow Tencent ingest cannot starve the source read. Sources
-          # are public (ghcr.io / ghcr.hasscn.top), pulled anonymously.
+          # so the slow Tencent ingest cannot starve the source read. All
+          # sources are public repos on ghcr.io, pulled anonymously.
           stage="${RUNNER_TEMP}/stage-${NAME}"
           attempt=1
           while [ "${attempt}" -le 3 ]; do
