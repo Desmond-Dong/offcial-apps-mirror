@@ -185,11 +185,19 @@ jobs:
             "s|ghcr.io/hassio-addons/|${REG}/hassio-addons/|g; s|/{arch}|-{arch}|g"
           rewrite "${RUNNER_TEMP}/dirs-esphome.txt" \
             "s|ghcr.io/esphome/|${ACR_REGISTRY_HK}/esp-mirror/|g"
+          # music-assistant add-ons can also carry third-party images (e.g.
+          # ytm_po_token_generator's docker hub image); sync files everything
+          # under ma-mirror/<image basename>, so also rewrite any other host
+          # form to that (idempotent for lines already rewritten above)
           rewrite "${RUNNER_TEMP}/dirs-music.txt" \
-            "s|ghcr.io/music-assistant/|${ACR_REGISTRY_HK}/ma-mirror/|g"
-          # official core add-ons use the supervisor alias homeassistant/
+            "s|ghcr.io/music-assistant/|${ACR_REGISTRY_HK}/ma-mirror/|g; s|^image: .*/|image: ${ACR_REGISTRY_HK}/ma-mirror/|"
+          # official core add-ons: the image can be the supervisor alias
+          # homeassistant/{arch}-addon-* or a direct registry image
+          # (ghcr.io/home-assistant/app-*, ghcr.io/ohf-voice, docker hub);
+          # sync files every one under ha-apps/<image basename>, so rewrite
+          # the host portion of whatever form appears to that
           rewrite "${RUNNER_TEMP}/dirs-official.txt" \
-            "s|^image: homeassistant/|image: ${REG}/ha-apps/|"
+            "s|^image: homeassistant/|image: ${REG}/ha-apps/|; s|^image: .*/|image: ${REG}/ha-apps/|"
 
       - name: Remove excluded add-ons and keep previous versions
         env:
