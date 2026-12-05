@@ -8,7 +8,7 @@ url: https://github.com/OHF-Voice/app-voice-support
 # Where the shared app workflow publishes the built image. The
 # standalone image is published beside it as app-voice-support-standalone,
 # so the two never share a tag.
-image: ghcr.io/ohf-voice/app-voice-support
+image: ccr.ccs.tencentyun.com/ha-apps/app-voice-support
 arch:
   - amd64
   - aarch64

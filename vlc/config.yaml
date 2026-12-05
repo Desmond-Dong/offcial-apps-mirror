@@ -10,7 +10,7 @@ audio: true
 discovery:
 - vlc_telnet
 homeassistant: 2021.3.0.dev20210216
-image: ghcr.io/home-assistant/app-vlc
+image: ccr.ccs.tencentyun.com/ha-apps/app-vlc
 ingress: true
 init: false
 map:

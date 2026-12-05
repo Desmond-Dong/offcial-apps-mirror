@@ -11,7 +11,7 @@ arch:
 - amd64
 backup_post: unlock-tables-for-backup
 backup_pre: lock-tables-for-backup
-image: ghcr.io/home-assistant/app-mariadb
+image: ccr.ccs.tencentyun.com/ha-apps/app-mariadb
 init: false
 options:
   databases:

@@ -8,7 +8,7 @@ arch:
 - amd64
 gpio: true
 hassio_api: true
-image: ghcr.io/home-assistant/app-silabs-flasher
+image: ccr.ccs.tencentyun.com/ha-apps/app-silabs-flasher
 init: false
 options:
   device: null

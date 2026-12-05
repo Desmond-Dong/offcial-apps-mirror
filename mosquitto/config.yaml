@@ -9,7 +9,7 @@ arch:
 auth_api: true
 discovery:
 - mqtt
-image: ghcr.io/home-assistant/app-mosquitto
+image: ccr.ccs.tencentyun.com/ha-apps/app-mosquitto
 map:
 - ssl
 - share

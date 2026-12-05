@@ -21,7 +21,7 @@ privileged:
 - NET_RAW
 devices:
 - /dev/net/tun
-image: ghcr.io/home-assistant/app-openthread-border-router
+image: ccr.ccs.tencentyun.com/ha-apps/app-openthread-border-router
 init: false
 log_format: timestamp
 options:

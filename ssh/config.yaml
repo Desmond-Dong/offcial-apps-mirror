@@ -10,7 +10,7 @@ audio: true
 hassio_api: true
 hassio_role: manager
 host_dbus: true
-image: ghcr.io/home-assistant/app-ssh
+image: ccr.ccs.tencentyun.com/ha-apps/app-ssh
 ingress: true
 init: false
 map:

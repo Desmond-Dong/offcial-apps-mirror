@@ -15,7 +15,7 @@ discovery:
 - deconz
 gpio: true
 homeassistant: 0.91.2
-image: ghcr.io/home-assistant/app-deconz
+image: ccr.ccs.tencentyun.com/ha-apps/app-deconz
 ingress: true
 ingress_entry: ingress.html
 init: false

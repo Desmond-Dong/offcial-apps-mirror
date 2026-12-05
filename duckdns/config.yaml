@@ -8,7 +8,7 @@ arch:
 - amd64
 hassio_api: true
 init: false
-image: ghcr.io/home-assistant/app-duckdns
+image: ccr.ccs.tencentyun.com/ha-apps/app-duckdns
 map:
 - ssl:rw
 options:
