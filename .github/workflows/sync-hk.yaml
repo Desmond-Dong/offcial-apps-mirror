@@ -438,10 +438,19 @@ jobs:
               fi
             done <<<"${plats}"
 
-            # Rebuild the plain multi-arch tag only when something was pushed;
-            # if every arch was already up to date the index is unchanged, and
-            # re-publishing it would only burn TCR API quota (429s)
-            if [ "${#failed[@]}" -eq 0 ] && [ "${copied}" -gt 0 ] && [ "${#tags[@]}" -gt 0 ]; then
+            # Rebuild the plain multi-arch tag when something was pushed, or
+            # when the plain tag does not exist yet: runs that predate index
+            # creation left per-arch tags without it, and a job with nothing
+            # new to copy would otherwise never repair that, leaving installs
+            # of the plain name on a 404. When every arch is up to date and
+            # the index already exists, re-publishing it would only burn TCR
+            # API quota (429s)
+            index_missing=0
+            if ! dst_exists "${PREFIX}/${ADDON}:${VERSION}"; then
+              index_missing=1
+            fi
+            if [ "${#failed[@]}" -eq 0 ] && [ "${#tags[@]}" -gt 0 ] &&
+               { [ "${copied}" -gt 0 ] || [ "${index_missing}" = 1 ]; }; then
               if ! docker buildx imagetools create --tag "${PREFIX}/${ADDON}:${VERSION}" "${tags[@]}"; then
                 failed+=("index rebuild")
               fi
