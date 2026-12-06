@@ -399,8 +399,12 @@ jobs:
               fi
             done <<<"$(jq -r '.[]' <<<"${ARCHES}")"
           else
-            # Plain tag is a multi-arch index: copy every real platform to a
-            # per-arch tag, then rebuild the plain tag as an index over them
+            # Plain tag is a multi-arch index: push every real platform into
+            # the plain repository under an arch-suffixed tag, then assemble
+            # the plain tag as an index over them. Keeping everything inside
+            # one repository avoids TCR's cross-repository blob copies, whose
+            # COS backend resets large transfers and stalled plain-name
+            # indexes assembled from the per-arch repositories indefinitely
             src="${SRC}:${VERSION}"
             src_raw="$(docker buildx imagetools inspect --raw "${src}" 2>/dev/null || true)"
             if [ -z "${src_raw}" ]; then
@@ -416,53 +420,48 @@ jobs:
               exit 0
             fi
 
+            plain="${PREFIX}/${ADDON}:${VERSION}"
             tags=()
             copied=0
-            while IFS=$'\t' read -r goarch variant; do
-              harch="$(hassio_arch "${goarch}" "${variant}")"
-              dst="${PREFIX}/${ADDON}-${harch}:${VERSION}"
-              echo "${NS}/${ADDON}-${harch}" >> "${REPOS}"
+            if [ "${FORCE}" != "true" ] && dst_exists "${plain}"; then
+              # the plain tag already carries every platform of this version
+              synced=("plain tag already present")
+            else
+              while IFS=$'\t' read -r goarch variant; do
+                harch="$(hassio_arch "${goarch}" "${variant}")"
+                dst="${PREFIX}/${ADDON}:${VERSION}-${harch}"
 
-              if [ "${FORCE}" != "true" ] && dst_exists "${dst}"; then
-                synced+=("${harch} (already up to date)")
-                tags+=("${dst}")
-                continue
-              fi
-
-              if copy_one "${src}" "${dst}" "${goarch}" "${variant}" "${RUNNER_TEMP}/stage-${harch}"; then
-                synced+=("${harch}")
-                tags+=("${dst}")
-                copied=$((copied + 1))
-              else
-                failed+=("${harch}")
-              fi
-            done <<<"${plats}"
-
-            # Rebuild the plain multi-arch tag when something was pushed, or
-            # when the plain tag does not exist yet: runs that predate index
-            # creation left per-arch tags without it, and a job with nothing
-            # new to copy would otherwise never repair that, leaving installs
-            # of the plain name on a 404. When every arch is up to date and
-            # the index already exists, re-publishing it would only burn TCR
-            # API quota (429s)
-            index_missing=0
-            if ! dst_exists "${PREFIX}/${ADDON}:${VERSION}"; then
-              index_missing=1
-            fi
-            if [ "${#failed[@]}" -eq 0 ] && [ "${#tags[@]}" -gt 0 ] &&
-               { [ "${copied}" -gt 0 ] || [ "${index_missing}" = 1 ]; }; then
-              # TCR's COS backend intermittently resets blob-copy
-              # connections during index assembly; retry like copy_one
-              attempt=0
-              while ! docker buildx imagetools create --tag "${PREFIX}/${ADDON}:${VERSION}" "${tags[@]}"; do
-                attempt=$((attempt + 1))
-                if [ "${attempt}" -ge 3 ]; then
-                  failed+=("index rebuild")
-                  break
+                if [ "${FORCE}" != "true" ] && dst_exists "${dst}"; then
+                  synced+=("${harch} (already up to date)")
+                  tags+=("${dst}")
+                  continue
                 fi
-                echo "index create attempt ${attempt} failed for ${PREFIX}/${ADDON}:${VERSION}, retrying"
-                sleep $((attempt * 10))
-              done
+
+                if copy_one "${src}" "${dst}" "${goarch}" "${variant}" "${RUNNER_TEMP}/stage-${harch}"; then
+                  synced+=("${harch}")
+                  tags+=("${dst}")
+                  copied=$((copied + 1))
+                else
+                  failed+=("${harch}")
+                fi
+              done <<<"${plats}"
+
+              # Assemble the plain tag only from a complete platform set; the
+              # assembly stays inside the repository, so a failed platform
+              # simply retries on the next run and the tags already pushed
+              # are picked up then
+              if [ "${#failed[@]}" -eq 0 ] && [ "${#tags[@]}" -gt 0 ]; then
+                attempt=0
+                while ! docker buildx imagetools create --tag "${plain}" "${tags[@]}"; do
+                  attempt=$((attempt + 1))
+                  if [ "${attempt}" -ge 3 ]; then
+                    failed+=("index rebuild")
+                    break
+                  fi
+                  echo "index create attempt ${attempt} failed for ${plain}, retrying"
+                  sleep $((attempt * 10))
+                done
+              fi
             fi
             echo "${NS}/${ADDON}" >> "${REPOS}"
           fi
