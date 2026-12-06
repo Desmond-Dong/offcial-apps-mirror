@@ -451,9 +451,18 @@ jobs:
             fi
             if [ "${#failed[@]}" -eq 0 ] && [ "${#tags[@]}" -gt 0 ] &&
                { [ "${copied}" -gt 0 ] || [ "${index_missing}" = 1 ]; }; then
-              if ! docker buildx imagetools create --tag "${PREFIX}/${ADDON}:${VERSION}" "${tags[@]}"; then
-                failed+=("index rebuild")
-              fi
+              # TCR's COS backend intermittently resets blob-copy
+              # connections during index assembly; retry like copy_one
+              attempt=0
+              while ! docker buildx imagetools create --tag "${PREFIX}/${ADDON}:${VERSION}" "${tags[@]}"; do
+                attempt=$((attempt + 1))
+                if [ "${attempt}" -ge 3 ]; then
+                  failed+=("index rebuild")
+                  break
+                fi
+                echo "index create attempt ${attempt} failed for ${PREFIX}/${ADDON}:${VERSION}, retrying"
+                sleep $((attempt * 10))
+              done
             fi
             echo "${NS}/${ADDON}" >> "${REPOS}"
           fi
