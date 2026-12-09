@@ -7,12 +7,13 @@ name: Sync images (HA system)
 # https://version.home-assistant.io/stable.json (also the fallback when an
 # optional manifest is unavailable), https://version.hasscn.top/stable.json
 # and https://version.home-assistant.io/beta.json (only version numbers are
-# taken from those two, never image locations). Everything except the
-# supervisor (core, cli, audio, dns, observer, multicast) is pulled from
-# ghcr.io/home-assistant into the ha-mirror namespace. The supervisor is
-# deliberately NOT taken from home-assistant upstream: it comes from the
-# ha-china organization on ghcr.io and lands in the ha-china namespace of
-# the HK registry. Only images are synced; nothing is committed here.
+# taken from those two, never image locations). Every image lands in the
+# ha-china namespace of the HK registry: the supervisor is deliberately
+# NOT taken from home-assistant upstream - it comes from the ha-china
+# organization on ghcr.io (a community rebuild), while the supervisor
+# components (cli, audio, dns, observer, multicast) and the per-machine
+# core images are pulled from ghcr.io/home-assistant. Only images are
+# synced; nothing is committed here.
 
 # yamllint disable-line rule:truthy
 on:
@@ -182,7 +183,7 @@ jobs:
               for arch in ${ARCHES}; do
                 name="${arch}-hassio-${comp}"
                 if registry_ok ghcr.io "home-assistant/${name}" "${ver}"; then
-                  rows+=("${name}"$'\t'"${ver}"$'\t'"ghcr.io/home-assistant/${name}"$'\t'"ha-mirror")
+                  rows+=("${name}"$'\t'"${ver}"$'\t'"ghcr.io/home-assistant/${name}"$'\t'"ha-china")
                 else
                   echo "::notice::${name}:${ver} not on ghcr.io, skipping"
                 fi
@@ -199,7 +200,7 @@ jobs:
             [ "${machine}" = "default" ] && continue
             name="${machine}-homeassistant"
             if registry_ok ghcr.io "home-assistant/${name}" "${ver}"; then
-              rows+=("${name}"$'\t'"${ver}"$'\t'"ghcr.io/home-assistant/${name}"$'\t'"ha-mirror")
+              rows+=("${name}"$'\t'"${ver}"$'\t'"ghcr.io/home-assistant/${name}"$'\t'"ha-china")
             else
               echo "::notice::${name}:${ver} not on ghcr.io, skipping"
             fi
