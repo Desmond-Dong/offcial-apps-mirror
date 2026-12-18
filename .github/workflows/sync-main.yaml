@@ -506,11 +506,59 @@ jobs:
             return 1
           }
 
+          # Raw upstream manifest via the registry HTTP API with the bearer
+          # token dance (anonymous on ghcr.io, authenticated on docker.io when
+          # credentials are set). `docker buildx imagetools inspect --raw`
+          # cannot tell a definitive "not published" (404) apart from
+          # transient registry trouble (429/5xx/transport), and a ghcr
+          # throttle right after pulling several large images used to be
+          # misreported as "upstream image not published yet" - the version
+          # was silently skipped and only a later run picked it up.
+          # Sets SRC_RAW (manifest body on success) and SRC_HTTP (final HTTP
+          # status); returns 0 with a body, 1 without (404 = definitive miss).
+          SRC_RAW="" SRC_HTTP="000"
+          src_fetch_raw() {
+            local src="$1" version="$2" host repo challenge realm service token accept attempt auth tq
+            host="${src%%/*}"
+            repo="${src#*/}"
+            [ "${host}" = "docker.io" ] && host="index.docker.io"
+            accept="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json"
+            SRC_RAW="" SRC_HTTP="000"
+            for attempt in 1 2 3 4; do
+              token=""
+              challenge="$(curl -s -o /dev/null -D - "https://${host}/v2/" | tr -d '\r' | grep -i '^www-authenticate:' | head -1 || true)"
+              realm=""; service=""
+              [[ "${challenge}" == *'realm="'* ]] && realm="$(sed -E 's/.*realm="([^"]+)".*/\1/' <<<"${challenge}")"
+              [[ "${challenge}" == *'service="'* ]] && service="$(sed -E 's/.*service="([^"]+)".*/\1/' <<<"${challenge}")"
+              if [ -n "${realm}" ]; then
+                tq="${realm}?scope=repository:${repo}:pull"
+                [ -n "${service}" ] && tq="${tq}&service=${service}"
+                auth=()
+                if [ "${host}" = "index.docker.io" ] && [ -n "${DOCKER_USERNAME:-}" ]; then
+                  auth=(-u "${DOCKER_USERNAME}:${DOCKER_PASSWORD}")
+                fi
+                token="$(curl -s "${auth[@]}" "${tq}" | jq -r '.token // .access_token // empty' || true)"
+              fi
+              auth=()
+              [ -n "${token}" ] && auth=(-H "Authorization: Bearer ${token}")
+              SRC_HTTP="$(curl -s -o "${RUNNER_TEMP}/src_manifest.json" -w '%{http_code}' "${auth[@]}" -H "Accept: ${accept}" "https://${host}/v2/${repo}/manifests/${version}" || true)"
+              if [ "${SRC_HTTP}" = "200" ]; then
+                SRC_RAW="$(cat "${RUNNER_TEMP}/src_manifest.json")"
+                return 0
+              fi
+              [ "${SRC_HTTP}" = "404" ] && return 1
+              echo "upstream manifest fetch attempt ${attempt} failed (HTTP ${SRC_HTTP}) for ${src}:${version}, retrying"
+              sleep $((attempt * 20))
+            done
+            return 1
+          }
+
           # Sync one version of this add-on's repository. Runs once per item;
           # items sharing the destination repository (see prepare) are handled
           # by the same job, serially, so TCR never sees concurrent pushes.
-          # Returns 0 = synced, 1 = infra failure, 2 = upstream has no image
-          # for this version (yet) - not a failure of this workflow.
+          # Returns 0 = synced, 1 = infra failure, 2 = upstream image not
+          # available right now (definitively unpublished, or registry
+          # unreachable after retries) - not a failure of this workflow.
           sync_one() {
             local label="$1" src="$2" version="$3" arches="$4"
 
@@ -556,9 +604,15 @@ jobs:
             # COS backend resets large transfers and stalled plain-name
             # indexes assembled from the per-arch repositories indefinitely
             local src_raw plain harch goarch variant dst tags=()
-            src_raw="$(docker buildx imagetools inspect --raw "${src}:${version}" 2>/dev/null || true)"
+            src_fetch_raw "${src}" "${version}" || true
+            src_raw="${SRC_RAW}"
             if [ -z "${src_raw}" ]; then
-              echo "- ⚠️ **${label}** \`${version}\`: upstream image not published yet (${src}:${version})" >> "${GITHUB_STEP_SUMMARY}"
+              if [ "${SRC_HTTP}" = "404" ]; then
+                echo "- ⚠️ **${label}** \`${version}\`: upstream image not published yet (${src}:${version})" >> "${GITHUB_STEP_SUMMARY}"
+              else
+                echo "::warning::${label} ${version}: upstream temporarily unreachable (HTTP ${SRC_HTTP}), skipped - a later run retries"
+                echo "- ⚠️ **${label}** \`${version}\`: upstream temporarily unreachable (HTTP ${SRC_HTTP}), skipped - a later run retries (${src}:${version})" >> "${GITHUB_STEP_SUMMARY}"
+              fi
               return 2
             fi
 
