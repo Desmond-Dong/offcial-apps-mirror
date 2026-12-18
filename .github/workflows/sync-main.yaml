@@ -137,11 +137,22 @@ jobs:
               esac
             done
           done
+          # Group rows that land in the same destination repository (same
+          # upstream image basename): TCR issues push tokens per repository
+          # and rejects concurrent ones, so one matrix job must own one
+          # repository and copy its versions one after another.
           matrix="$(printf '%s\n' "${rows[@]}" | jq -c -R -s '
             split("\n")
             | map(select(length > 0) | split("\t") |
                 {name: .[0], version: .[1], src: .[2], label: .[3],
                  mode: .[4], arches: (.[5] | fromjson), ns: .[6]})
+            | group_by(.ns + "/" + .name)
+            | map({
+                name: .[0].name,
+                ns: .[0].ns,
+                mode: .[0].mode,
+                items: [.[] | {version, src, label, arches}]
+              })
           ')"
           echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
           printf '%s' "${matrix}" > "${RUNNER_TEMP}/matrix.json"
@@ -176,8 +187,9 @@ jobs:
           for item in matrix:
               ns = item["ns"]
               if item["mode"] == "arch":
-                  for arch in item["arches"]:
-                      repos.add(f"{ns}/" + item["name"].replace("{arch}", arch))
+                  for sub in item["items"]:
+                      for arch in sub["arches"]:
+                          repos.add(f"{ns}/" + item["name"].replace("{arch}", arch))
               else:
                   repos.add(f"{ns}/{item['name']}")
 
@@ -199,7 +211,7 @@ jobs:
           PY
 
   sync-images:
-    name: Sync ${{ matrix.addon.label }} to Tencent TCR
+    name: Sync ${{ matrix.addon.ns }}/${{ matrix.addon.name }} to Tencent TCR
     needs: prepare
     runs-on: ubuntu-latest
     # large images (n8n, grafana ...) can take 40+ minutes to copy through
@@ -254,12 +266,9 @@ jobs:
       - name: Sync images
         env:
           ADDON: ${{ matrix.addon.name }}
-          LABEL: ${{ matrix.addon.label }}
-          SRC: ${{ matrix.addon.src }}
-          VERSION: ${{ matrix.addon.version }}
-          MODE: ${{ matrix.addon.mode }}
-          ARCHES: ${{ toJson(matrix.addon.arches) }}
           NS: ${{ matrix.addon.ns }}
+          MODE: ${{ matrix.addon.mode }}
+          ITEMS: ${{ toJson(matrix.addon.items) }}
           FORCE: ${{ inputs.force_sync || false }}
           DRY_RUN: "false"
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
@@ -300,27 +309,28 @@ jobs:
             esac
           }
 
-          # TCR personal edition rate limits the registry API (429); a failed
-          # existence check must be retried before treating the tag as absent,
+          # TCR personal edition rate limits the registry API (429) and
+          # rejects overlapping push-token requests; a failed existence
+          # check must be retried before treating the tag as absent,
           # otherwise already-synced images get re-pushed every run.
           dst_exists() {
             local try=0
-            while [ "${try}" -lt 3 ]; do
+            while [ "${try}" -lt 5 ]; do
               if docker buildx imagetools inspect "$1" >/dev/null 2>&1; then
                 return 0
               fi
               try=$((try + 1))
-              [ "${try}" -lt 3 ] && sleep $((try * 5))
+              [ "${try}" -lt 5 ] && sleep $((try * 10 + RANDOM % 10))
             done
             return 1
           }
 
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            echo "- ⏳ **${LABEL}** (\`${PREFIX}/${ADDON}:${VERSION}\`): syncing" >> "${GITHUB_STEP_SUMMARY}"
+            echo "- ⏳ **${NS}/${ADDON}**: syncing $(jq 'length' <<<"${ITEMS}") version(s)" >> "${GITHUB_STEP_SUMMARY}"
           fi
 
           if [ "${DRY_RUN}" = "true" ]; then
-            echo "- 🔈 **${LABEL}**: dry run, nothing pushed" >> "${GITHUB_STEP_SUMMARY}"
+            echo "- 🔈 **${NS}/${ADDON}**: dry run, nothing pushed" >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
 
@@ -333,12 +343,6 @@ jobs:
           # rejects ("403 blob type invalid").
           # docker.io anonymous pulls are rate limited: authenticate when the
           # source lives on docker.io, stay anonymous for ghcr.io.
-          if [[ "${SRC}" == docker.io/* ]]; then
-            src_creds=(--src-creds "${DOCKER_USERNAME}:${DOCKER_PASSWORD}")
-          else
-            src_creds=(--src-no-creds)
-          fi
-
           # Two-phase copy: pull the image from the source to local disk first
           # (zstd -> gzip, OCI -> docker schema2 conversion happens here), then
           # push the local copy to the registry. Streaming directly between
@@ -352,17 +356,32 @@ jobs:
 
             # phase 1 stores the image verbatim on local disk (no format
             # conversion: the dir transport rejects a zstd -> v2s2 manifest
-            # conversion) and phase 2 pushes the local copy, converting it to
-            # gzip schema2 on the way out. Phase-2 reads come from local disk,
-            # so the docker.io source connection can no longer be starved by
-            # the slow registry upload.
+            # conversion); retried independently, the source is not touched
+            # again once a local copy exists
             local attempt=1
             while [ "${attempt}" -le 3 ]; do
               if docker run --rm -v "${stage}:/stage" quay.io/skopeo/stable copy \
                   "${override[@]}" \
                   "${src_creds[@]}" \
-                  "docker://${src_ref}" "dir:/stage" \
-                && docker run --rm -v "${stage}:/stage" quay.io/skopeo/stable copy \
+                  "docker://${src_ref}" "dir:/stage"; then
+                break
+              fi
+              echo "source pull attempt ${attempt} failed for ${src_ref}, retrying"
+              attempt=$((attempt + 1))
+              [ "${attempt}" -le 3 ] && sleep $((attempt * 15))
+            done
+            if [ "${attempt}" -gt 3 ]; then
+              sudo rm -rf "${stage}"
+              return 1
+            fi
+
+            # phase 2 pushes the local copy, converting it to gzip schema2 on
+            # the way out. Reads come from local disk, so the docker.io source
+            # connection can no longer be starved by the slow registry upload;
+            # longer exponential backoff rides out TCR token/rate-limit 403s.
+            attempt=1
+            while [ "${attempt}" -le 6 ]; do
+              if docker run --rm -v "${stage}:/stage" quay.io/skopeo/stable copy \
                   --format v2s2 \
                   --dest-compress-format gzip \
                   --dest-force-compress-format \
@@ -371,112 +390,141 @@ jobs:
                 sudo rm -rf "${stage}"
                 return 0
               fi
-              echo "copy attempt ${attempt} failed for ${dst}, retrying"
+              echo "registry push attempt ${attempt} failed for ${dst}, retrying"
               attempt=$((attempt + 1))
-              sleep $((attempt * 15))
+              [ "${attempt}" -le 6 ] && sleep $((30 * (1 << (attempt - 2)) + RANDOM % 30))
             done
             sudo rm -rf "${stage}"
             return 1
           }
 
-          synced=()
-          failed=()
+          # Sync one version of this add-on's repository. Runs once per item;
+          # items sharing the destination repository (see prepare) are handled
+          # by the same job, serially, so TCR never sees concurrent pushes.
+          # Returns 0 = synced, 1 = infra failure, 2 = upstream has no image
+          # for this version (yet) - not a failure of this workflow.
+          sync_one() {
+            local label="$1" src="$2" version="$3" arches="$4"
 
-          if [ "${MODE}" = "arch" ]; then
-            # One image per architecture, named with {arch} inside the path
-            # (official core add-ons: {arch}-addon-<name>)
-            while IFS= read -r harch; do
-              [ -n "${harch}" ] || continue
-              set -- $(go_arch "${harch}")
-              dst="${PREFIX}/${ADDON//\{arch\}/${harch}}:${VERSION}"
-              src_ref="${SRC//\{arch\}/${harch}}:${VERSION}"
-              echo "${NS}/${ADDON//\{arch\}/${harch}}" >> "${REPOS}"
+            echo "- ⏳ **${label}** (\`${PREFIX}/${ADDON}:${version}\`): syncing" >> "${GITHUB_STEP_SUMMARY}"
 
-              if [ "${FORCE}" != "true" ] && dst_exists "${dst}"; then
-                synced+=("${harch} (already up to date)")
-                continue
-              fi
+            src_creds=(--src-no-creds)
+            if [[ "${src}" == docker.io/* ]]; then
+              src_creds=(--src-creds "${DOCKER_USERNAME}:${DOCKER_PASSWORD}")
+            fi
 
-              if copy_one "${src_ref}" "${dst}" "$1" "${2:-}" "${RUNNER_TEMP}/stage-${harch}"; then
-                synced+=("${harch}")
-              else
-                failed+=("${harch}")
-              fi
-            done <<<"$(jq -r '.[]' <<<"${ARCHES}")"
-          else
+            if [ "${MODE}" = "arch" ]; then
+              # One image per architecture, named with {arch} inside the path
+              # (official core add-ons: {arch}-addon-<name>)
+              local harch goarch variant dst src_ref
+              while IFS= read -r harch; do
+                [ -n "${harch}" ] || continue
+                set -- $(go_arch "${harch}")
+                goarch="$1"
+                variant="${2:-}"
+                dst="${PREFIX}/${ADDON//\{arch\}/${harch}}:${version}"
+                src_ref="${src//\{arch\}/${harch}}:${version}"
+                echo "${NS}/${ADDON//\{arch\}/${harch}}" >> "${REPOS}"
+
+                if [ "${FORCE}" != "true" ] && dst_exists "${dst}"; then
+                  echo "- ✅ **${label}** \`${version}\`: ${harch} (already up to date)" >> "${GITHUB_STEP_SUMMARY}"
+                  continue
+                fi
+
+                if copy_one "${src_ref}" "${dst}" "${goarch}" "${variant}" "${RUNNER_TEMP}/stage-${harch}"; then
+                  echo "- ✅ **${label}** \`${version}\`: ${harch}" >> "${GITHUB_STEP_SUMMARY}"
+                else
+                  echo "- ❌ **${label}** \`${version}\`: failed: ${harch}" >> "${GITHUB_STEP_SUMMARY}"
+                  return 1
+                fi
+              done <<<"$(jq -r '.[]' <<<"${arches}")"
+              return 0
+            fi
+
             # Plain tag is a multi-arch index: push every real platform into
             # the plain repository under an arch-suffixed tag, then assemble
             # the plain tag as an index over them. Keeping everything inside
             # one repository avoids TCR's cross-repository blob copies, whose
             # COS backend resets large transfers and stalled plain-name
             # indexes assembled from the per-arch repositories indefinitely
-            src="${SRC}:${VERSION}"
-            src_raw="$(docker buildx imagetools inspect --raw "${src}" 2>/dev/null || true)"
+            local src_raw plain harch goarch variant dst tags=()
+            src_raw="$(docker buildx imagetools inspect --raw "${src}:${version}" 2>/dev/null || true)"
             if [ -z "${src_raw}" ]; then
-              echo "- ⚠️ **${LABEL}** \`${VERSION}\`: upstream image not published yet (${src})" >> "${GITHUB_STEP_SUMMARY}"
-              exit 0
+              echo "- ⚠️ **${label}** \`${version}\`: upstream image not published yet (${src}:${version})" >> "${GITHUB_STEP_SUMMARY}"
+              return 2
             fi
 
+            local plats
             plats="$(jq -r '.manifests[]?
               | select((.platform.os // "") != "unknown" and (.platform.architecture // "") != "unknown")
               | "\(.platform.architecture)\t\(.platform.variant // "")"' <<<"${src_raw}" | sort -u)"
             if [ -z "${plats}" ]; then
-              echo "- ⚠️ **${LABEL}** \`${VERSION}\`: no platform manifests in upstream index" >> "${GITHUB_STEP_SUMMARY}"
-              exit 0
+              echo "- ⚠️ **${label}** \`${version}\`: no platform manifests in upstream index" >> "${GITHUB_STEP_SUMMARY}"
+              return 2
             fi
 
-            plain="${PREFIX}/${ADDON}:${VERSION}"
-            tags=()
-            copied=0
+            plain="${PREFIX}/${ADDON}:${version}"
+            echo "${NS}/${ADDON}" >> "${REPOS}"
             if [ "${FORCE}" != "true" ] && dst_exists "${plain}"; then
               # the plain tag already carries every platform of this version
-              synced=("plain tag already present")
-            else
-              while IFS=$'\t' read -r goarch variant; do
-                harch="$(hassio_arch "${goarch}" "${variant}")"
-                dst="${PREFIX}/${ADDON}:${VERSION}-${harch}"
-
-                if [ "${FORCE}" != "true" ] && dst_exists "${dst}"; then
-                  synced+=("${harch} (already up to date)")
-                  tags+=("${dst}")
-                  continue
-                fi
-
-                if copy_one "${src}" "${dst}" "${goarch}" "${variant}" "${RUNNER_TEMP}/stage-${harch}"; then
-                  synced+=("${harch}")
-                  tags+=("${dst}")
-                  copied=$((copied + 1))
-                else
-                  failed+=("${harch}")
-                fi
-              done <<<"${plats}"
-
-              # Assemble the plain tag only from a complete platform set; the
-              # assembly stays inside the repository, so a failed platform
-              # simply retries on the next run and the tags already pushed
-              # are picked up then
-              if [ "${#failed[@]}" -eq 0 ] && [ "${#tags[@]}" -gt 0 ]; then
-                attempt=0
-                while ! docker buildx imagetools create --tag "${plain}" "${tags[@]}"; do
-                  attempt=$((attempt + 1))
-                  if [ "${attempt}" -ge 3 ]; then
-                    failed+=("index rebuild")
-                    break
-                  fi
-                  echo "index create attempt ${attempt} failed for ${plain}, retrying"
-                  sleep $((attempt * 10))
-                done
-              fi
+              echo "- ✅ **${label}** \`${version}\`: plain tag already present" >> "${GITHUB_STEP_SUMMARY}"
+              return 0
             fi
-            echo "${NS}/${ADDON}" >> "${REPOS}"
-          fi
 
-          if [ "${#failed[@]}" -gt 0 ]; then
-            echo "- ❌ **${LABEL}** \`${VERSION}\`: failed: ${failed[*]}" >> "${GITHUB_STEP_SUMMARY}"
+            while IFS=$'\t' read -r goarch variant; do
+              harch="$(hassio_arch "${goarch}" "${variant}")"
+              dst="${PREFIX}/${ADDON}:${version}-${harch}"
+
+              if [ "${FORCE}" != "true" ] && dst_exists "${dst}"; then
+                tags+=("${dst}")
+                continue
+              fi
+
+              if copy_one "${src}:${version}" "${dst}" "${goarch}" "${variant}" "${RUNNER_TEMP}/stage-${harch}"; then
+                tags+=("${dst}")
+              else
+                echo "- ❌ **${label}** \`${version}\`: failed: ${harch}" >> "${GITHUB_STEP_SUMMARY}"
+                return 1
+              fi
+            done <<<"${plats}"
+
+            # Assemble the plain tag only from a complete platform set; the
+            # assembly stays inside the repository, so a failed platform
+            # simply retries on the next run and the tags already pushed
+            # are picked up then
+            if [ "${#tags[@]}" -gt 0 ]; then
+              local attempt=0
+              while ! docker buildx imagetools create --tag "${plain}" "${tags[@]}"; do
+                attempt=$((attempt + 1))
+                if [ "${attempt}" -ge 6 ]; then
+                  echo "- ❌ **${label}** \`${version}\`: failed: index rebuild" >> "${GITHUB_STEP_SUMMARY}"
+                  return 1
+                fi
+                echo "index create attempt ${attempt} failed for ${plain}, retrying"
+                sleep $((15 * (1 << (attempt - 1)) + RANDOM % 20))
+              done
+            fi
+            echo "- ✅ **${label}** \`${version}\`: $(wc -l <<<"${plats}") platform(s)" >> "${GITHUB_STEP_SUMMARY}"
+            return 0
+          }
+
+          failed=0
+          while IFS= read -r item; do
+            [ -n "${item}" ] || continue
+            label="$(jq -r '.label' <<<"${item}")"
+            src="$(jq -r '.src' <<<"${item}")"
+            version="$(jq -r '.version' <<<"${item}")"
+            arches="$(jq -c '.arches // []' <<<"${item}")"
+            rc=0
+            sync_one "${label}" "${src}" "${version}" "${arches}" || rc=$?
+            if [ "${rc}" -eq 1 ]; then
+              failed=1
+            fi
+          done < <(jq -c '.[]' <<<"${ITEMS}")
+
+          if [ "${failed}" -ne 0 ]; then
             exit 1
           fi
-
-          echo "- ✅ **${LABEL}** \`${VERSION}\`: ${#synced[@]} platform(s) [${synced[*]}]" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Set repositories public
         env:
