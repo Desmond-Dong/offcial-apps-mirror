@@ -402,7 +402,33 @@ jobs:
             --arg maintainer "$REPO_MAINTAINER" \
             '{name: $name, url: $url, maintainer: $maintainer}' > repository.json
 
+      # Plain shell instead of git-auto-commit-action: the tree is rebuilt
+      # from live upstreams while other pushes (a parallel publish, manual
+      # fixes) may land on main concurrently, so the push is retried on a
+      # rebase instead of failing the run.
       - name: Commit and push
-        uses: stefanzweifel/git-auto-commit-action@v7
-        with:
-          commit_message: "chore: sync upstream repository"
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "store tree unchanged, nothing to commit"
+            exit 0
+          fi
+          git commit -m "chore: sync upstream repository"
+          attempt=1
+          while true; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            if [ "${attempt}" -ge 4 ]; then
+              echo "::error::could not push the store tree after ${attempt} attempts"
+              exit 1
+            fi
+            echo "push rejected (main moved), re-basing and retrying (attempt ${attempt})"
+            git fetch origin main
+            git rebase origin/main
+            attempt=$((attempt + 1))
+            sleep $((attempt * 15))
+          done
