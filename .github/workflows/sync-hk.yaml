@@ -207,6 +207,104 @@ jobs:
           print(f"pre-created {created} public repositories, {skipped} already existed or skipped")
           PY
 
+      # TCR personal edition has a hard, non-adjustable quota of 100 tags
+      # per repository. Daily dev/nightly tags accumulate until pushes start
+      # failing with a bare 403 from the token service (ma-mirror/server
+      # since 12-15, esp-mirror/esphome-hassio since 12-18). Keep a rolling
+      # window of the newest versions per repository so pushes always fit.
+      - name: Trim old tags (registry quota)
+        env:
+          TENCENT_SECRET_ID: ${{ secrets.TENCENT_SECRET_ID }}
+          TENCENT_SECRET_KEY: ${{ secrets.TENCENT_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TENCENT_SECRET_ID}" ] || [ -z "${TENCENT_SECRET_KEY}" ]; then
+            echo "::warning::TENCENT_SECRET_ID / TENCENT_SECRET_KEY not configured, old tags are not trimmed"
+            exit 0
+          fi
+          pip install -q tencentcloud-sdk-python-tcr
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          from tencentcloud.common import credential
+          from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
+          from tencentcloud.tcr.v20190924 import models, tcr_client
+
+          KEEP = 30     # keep the tags of the newest 30 versions per repo
+          TRIGGER = 80  # only trim repositories holding more tags than this
+
+          # ha arch names as used in the per-arch tags (sync writes
+          # <version>-<hassio arch>); map back to the bare version
+          ARCHES = ("amd64", "aarch64", "armhf", "armv7", "i386", "arm", "386", "riscv64")
+
+          def version_of(tag):
+              return re.sub(r"-(?:%s)$" % "|".join(ARCHES), "", tag)
+
+          def version_key(version):
+              m = re.match(r"(\d+(?:\.\d+)*)(.*)", version)
+              if not m:
+                  return ((0,), "\uffff" + version)
+              nums = tuple(int(p) for p in m.group(1).split("."))
+              rest = m.group(2)
+              # releases sort above pre/dev releases of the same numbers
+              return (nums, "" if rest == "" else "0" + rest)
+
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "matrix.json"), encoding="utf-8") as f:
+              matrix = json.load(f)
+
+          repos = set()
+          for item in matrix:
+              ns = item["ns"]
+              if item["mode"] == "arch":
+                  for sub in item["items"]:
+                      for arch in sub["arches"]:
+                          repos.add(f"{ns}/" + item["name"].replace("{arch}", arch))
+              else:
+                  repos.add(f"{ns}/{item['name']}")
+
+          cred = credential.Credential(os.environ["TENCENT_SECRET_ID"], os.environ["TENCENT_SECRET_KEY"])
+          client = tcr_client.TcrClient(cred, "ap-hongkong")
+
+          for repo in sorted(repos):
+              tags = []
+              offset = 0
+              while True:
+                  req = models.DescribeImagePersonalRequest()
+                  req.RepoName = repo
+                  req.Limit = 100
+                  req.Offset = offset
+                  try:
+                      resp = client.DescribeImagePersonal(req)
+                  except TencentCloudSDKException as exc:
+                      print(f"note: {repo}: cannot list tags ({exc})")
+                      tags = None
+                      break
+                  data = resp.Data
+                  tags.extend(t.TagName for t in (data.TagInfo or []))
+                  if data.TotalCount is not None and offset + len(data.TagInfo) >= data.TotalCount:
+                      break
+                  offset += 100
+              if not tags:
+                  continue
+              if len(tags) <= TRIGGER:
+                  print(f"{repo}: {len(tags)} tags, nothing to trim")
+                  continue
+              latest = sorted({version_of(t) for t in tags}, key=version_key, reverse=True)[:KEEP]
+              keep = {t for t in tags if version_of(t) in set(latest)}
+              drop = sorted(t for t in tags if t not in keep)
+              print(f"{repo}: {len(tags)} tags, keeping {len(keep)} (newest {len(latest)} versions), deleting {len(drop)}")
+              for tag in drop:
+                  req = models.DeleteImagePersonalRequest()
+                  req.RepoName = repo
+                  req.Tag = tag
+                  try:
+                      client.DeleteImagePersonal(req)
+                  except TencentCloudSDKException as exc:
+                      print(f"warn: {repo}:{tag}: {exc}")
+          PY
+
   sync-images:
     name: Sync ${{ matrix.addon.ns }}/${{ matrix.addon.name }} to Tencent TCR HK
     needs: prepare
