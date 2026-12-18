@@ -232,8 +232,8 @@ jobs:
           from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
           from tencentcloud.tcr.v20190924 import models, tcr_client
 
-          KEEP = 30     # keep the tags of the newest 30 versions per repo
-          TRIGGER = 80  # only trim repositories holding more tags than this
+          KEEP = 40     # post-trim tag budget (newest versions first)
+          TRIGGER = 50  # only trim repositories holding more tags than this
 
           # ha arch names as used in the per-arch tags (sync writes
           # <version>-<hassio arch>); map back to the bare version
@@ -291,10 +291,21 @@ jobs:
               if len(tags) <= TRIGGER:
                   print(f"{repo}: {len(tags)} tags, nothing to trim")
                   continue
-              latest = sorted({version_of(t) for t in tags}, key=version_key, reverse=True)[:KEEP]
-              keep = {t for t in tags if version_of(t) in set(latest)}
+              # keep whole version groups (index tag + its per-arch tags
+              # together), newest first, until the tag budget is used up;
+              # at least the newest version is always kept
+              versions_desc = sorted({version_of(t) for t in tags}, key=version_key, reverse=True)
+              keep_versions = []
+              kept = 0
+              for ver in versions_desc:
+                  group = [t for t in tags if version_of(t) == ver]
+                  if keep_versions and kept + len(group) > KEEP:
+                      break
+                  keep_versions.append(ver)
+                  kept += len(group)
+              keep = {t for t in tags if version_of(t) in set(keep_versions)}
               drop = sorted(t for t in tags if t not in keep)
-              print(f"{repo}: {len(tags)} tags, keeping {len(keep)} (newest {len(latest)} versions), deleting {len(drop)}")
+              print(f"{repo}: {len(tags)} tags, keeping {len(keep)} of {len(keep_versions)} versions, deleting {len(drop)}")
               for tag in drop:
                   req = models.DeleteImagePersonalRequest()
                   req.RepoName = repo
