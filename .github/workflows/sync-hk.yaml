@@ -283,7 +283,7 @@ jobs:
                       break
                   data = resp.Data
                   tags.extend(t.TagName for t in (data.TagInfo or []))
-                  if data.TotalCount is not None and offset + len(data.TagInfo) >= data.TotalCount:
+                  if data.TagCount is not None and offset + len(data.TagInfo) >= data.TagCount:
                       break
                   offset += 100
               if not tags:
