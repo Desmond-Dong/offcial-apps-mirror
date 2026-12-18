@@ -1,10 +1,14 @@
 ---
 name: Publish add-on tree
 
-# Builds and commits the repository tree after the sync workflows have
-# pushed images. An add-on whose images failed to sync keeps the version
-# that was published last run (restored from git) instead of being dropped
-# from the store; the next publish retries it.
+# Builds and commits the repository tree. Before committing, every mirrored
+# image reference in the tree is verified against the registry itself with a
+# plain anonymous manifest fetch: an add-on whose version is not pullable
+# keeps the newest previous version whose images ARE pullable (found by
+# walking the git history), so the store never advertises an image the
+# registry cannot serve. Registry-side transient errors are retried and,
+# if they persist, leave the current version in place instead of rolling
+# anything back.
 #
 # Triggered by every completed sync run plus a safety-net cron. The cron is
 # offset to a point in the 6h cycle where both sync workflows are expected
@@ -24,7 +28,6 @@ on:
 
 permissions:
   contents: write
-  actions: read
 
 concurrency:
   group: publish-tree
@@ -43,8 +46,6 @@ env:
   REPO_NAME: Home Assistant Community Apps (Mirror)
   REPO_URL: https://github.com/Desmond-Dong/offcial-apps-mirror
   REPO_MAINTAINER: Desmond-Dong
-  SYNC_MAIN_WORKFLOW: sync-main.yaml
-  SYNC_HK_WORKFLOW: sync-hk.yaml
 
 jobs:
   publish:
@@ -56,51 +57,9 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: main
-
-      - name: Collect add-ons whose images failed to sync
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          failed="${RUNNER_TEMP}/failed-addons.txt"
-          : > "${failed}"
-          # latest completed run of one sync workflow -> failed add-on labels
-          collect_one() {
-            local wf="$1" run_id
-            run_id="$(gh run list \
-              --repo "${{ github.repository }}" \
-              --workflow "${wf}" --branch main --status completed \
-              --limit 1 --json databaseId --jq '.[0].databaseId // ""')"
-            if [ -z "${run_id}" ]; then
-              echo "::warning::${wf}: no completed run yet, cannot tell which of its images failed"
-              return 0
-            fi
-            echo "${wf}: latest completed run ${run_id}"
-            gh api \
-              "repos/${{ github.repository }}/actions/runs/${run_id}/jobs?per_page=100" \
-              --paginate \
-              --jq '.jobs[] | select(.name | startswith("Sync ")) | "\(.name)\t\(.conclusion // .status)"' \
-            | while IFS=$'\t' read -r name status; do
-                label="${name#Sync }"
-                label="${label%% to *}"
-                if [ "${status}" != "success" ]; then
-                  echo "${label}"
-                fi
-              done >> "${failed}"
-          }
-          # retry: a transient GitHub API failure must not block publishing
-          attempt=1
-          while [ "${attempt}" -le 3 ]; do
-            : > "${failed}"
-            if collect_one "${SYNC_MAIN_WORKFLOW}" && collect_one "${SYNC_HK_WORKFLOW}"; then
-              break
-            fi
-            : > "${failed}"
-            attempt=$((attempt + 1))
-            sleep 10
-          done
-          sort -u "${failed}" -o "${failed}"
-          echo "held back: $(paste -sd' ' "${failed}")"
+          # full history: the hold-back step may need to restore an older
+          # add-on version whose images are pullable
+          fetch-depth: 0
 
       - name: Clean previously mirrored add-ons
         run: |
@@ -199,30 +158,199 @@ jobs:
           rewrite "${RUNNER_TEMP}/dirs-official.txt" \
             "s|^image: homeassistant/|image: ${REG}/ha-apps/|; s|^image: .*/|image: ${REG}/ha-apps/|"
 
-      - name: Remove excluded add-ons and keep previous versions
-        env:
-          FAILED_ADDONS_FILE: ${{ runner.temp }}/failed-addons.txt
+      - name: Remove excluded add-ons
         run: |
           set -euo pipefail
           for name in ${SKIP_ADDONS}; do
             rm -rf "./${name}"
           done
-          # an add-on whose images did not finish syncing must not disappear
-          # from the store: put back the version published last run, so users
-          # keep a working (older) add-on until the retry succeeds
-          if [ -f "${FAILED_ADDONS_FILE}" ]; then
-            while IFS= read -r name; do
-              [ -n "${name}" ] || continue
-              if git cat-file -e "HEAD:${name}/config.yaml" 2>/dev/null; then
-                rm -rf "./${name}"
-                git checkout HEAD -- "${name}"
-                echo "kept previous version of ${name}"
-              else
-                echo "::warning::${name}: sync failed and no previous version exists, omitting"
-                rm -rf "./${name}"
+
+      # Ground truth is the registry, not the sync run status: for every
+      # add-on in the tree, fetch the version's manifest anonymously and
+      # hold the add-on back to the newest previous version that is actually
+      # pullable when it is not. Missing (404) is a definitive answer and
+      # rolls the version back; transient registry trouble (401/403/429/5xx)
+      # is retried and, if it persists, keeps the current version - a flaky
+      # probe must never rewrite the store on its own.
+      - name: Hold back add-ons whose images are not pullable
+        env:
+          REG_MAIN: "${{ env.ACR_REGISTRY }}"
+          REG_HK: "${{ env.ACR_REGISTRY_HK }}"
+        run: |
+          set -euo pipefail
+
+          declare -A TOKENS=()
+
+          # GET a manifest from an OCI registry anonymously; prints the HTTP
+          # status code (000 = transport/token failure). Bearer tokens are
+          # fetched once per repository from the 401 challenge and cached.
+          probe_manifest() {
+            local host="$1" repo="$2" ref="$3" out="$4"
+            local key="${host}/${repo}"
+            local challenge realm service status body ttry
+            if [ -z "${TOKENS[${key}]:-}" ]; then
+              challenge="$(curl -sS --max-time 30 -D - -o /dev/null "https://${host}/v2/" 2>/dev/null | tr -d '\r' || true)"
+              realm="$(sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate:.*realm="\([^"]*\)".*/\1/p' <<<"${challenge}" | tail -n 1)"
+              service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"${challenge}" | tail -n 1)"
+              if [ -n "${realm}" ]; then
+                ttry=1
+                while [ "${ttry}" -le 3 ]; do
+                  body="$(curl -sS --max-time 30 \
+                    "${realm}?service=${service}&scope=repository:${repo}:pull" 2>/dev/null)" || body=""
+                  # TCR answers a token request for a repository that does
+                  # not exist with this plain-text error: the image is
+                  # definitively not there
+                  if [ "${body}" = "image repo not found" ]; then
+                    echo "404"
+                    return 0
+                  fi
+                  TOKENS[${key}]="$(jq -r '.token // .access_token // empty' <<<"${body}" 2>/dev/null || true)"
+                  if [ -n "${TOKENS[${key}]:-}" ]; then
+                    break
+                  fi
+                  ttry=$((ttry + 1))
+                  sleep $((ttry * 10))
+                done
               fi
-            done < "${FAILED_ADDONS_FILE}"
-          fi
+              if [ -z "${TOKENS[${key}]:-}" ]; then
+                echo "000"
+                return 0
+              fi
+            fi
+            status="$(curl -sS --max-time 60 -o "${out}" -w '%{http_code}' \
+              -H "Authorization: Bearer ${TOKENS[${key}]}" \
+              -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json' \
+              "https://${host}/v2/${repo}/manifests/${ref}" 2>/dev/null)" || status="000"
+            # a rejected token poisons the cache; drop it so the next call
+            # re-authenticates
+            [ "${status}" = "401" ] && unset "TOKENS[${key}]"
+            echo "${status}"
+          }
+
+          # Is image:version pullable? Reads the arch list from the add-on's
+          # config for per-arch images ({arch} inside the path). Prints a
+          # human-readable reason when the answer is no.
+          # Returns 0 = pullable, 1 = definitively missing, 2 = could not be
+          # verified (registry transient errors).
+          verify_version() {
+            local image="$1" version="$2" dir="$3" cfg
+            cfg="${4:-./${dir}/config.yaml}"
+            local host repo status try out arch
+            host="${image%%/*}"
+            repo="${image#*/}"
+            out="${RUNNER_TEMP}/manifest.json"
+
+            if [[ "${repo}" == *"{arch}"* ]]; then
+              # one repository per architecture, named with the add-on's
+              # own arch names
+              while IFS= read -r arch; do
+                [ -n "${arch}" ] || continue
+                local arepo="${repo//\{arch\}/${arch}}"
+                for try in 1 2 3 4; do
+                  status="$(probe_manifest "${host}" "${arepo}" "${version}" "${out}")"
+                  case "${status}" in
+                    200|404) break ;;
+                    *) sleep $((try * 10)) ;;
+                  esac
+                done
+                case "${status}" in
+                  200) : ;;
+                  404) echo "${dir}: ${arepo}:${version} not found"; return 1 ;;
+                  *) echo "${dir}: ${arepo}:${version} unverifiable (HTTP ${status})"; return 2 ;;
+                esac
+              done < <(awk '
+                /^arch:/ { f=1; next }
+                f && /^[ \t]*- / { sub(/^[ \t]*- /, ""); print; next }
+                f && !/^[ \t]*$/ { f=0 }
+              ' "${cfg}")
+              return 0
+            fi
+
+            # plain tag carries every platform as a multi-arch index
+            for try in 1 2 3 4; do
+              status="$(probe_manifest "${host}" "${repo}" "${version}" "${out}")"
+              case "${status}" in
+                200|404) break ;;
+                *) sleep $((try * 10)) ;;
+              esac
+            done
+            case "${status}" in
+              404) echo "${dir}: ${repo}:${version} not found"; return 1 ;;
+              200)
+                if jq -e '.manifests | type == "array" and length > 0' "${out}" >/dev/null 2>&1; then
+                  return 0
+                fi
+                echo "${dir}: ${repo}:${version} is not a multi-arch index"
+                return 1 ;;
+              *) echo "${dir}: ${repo}:${version} unverifiable (HTTP ${status})"; return 2 ;;
+            esac
+          }
+
+          yaml_field() {
+            # first "field: value" line of a config on stdin, quotes stripped
+            awk -v f="$1" '$0 ~ "^"f":" { print $2; exit }' | tr -d "\"'"
+          }
+
+          mirrored() {
+            # only judge references that point at our own registries; any
+            # other host in an image line is not our responsibility
+            case "${1%%/*}" in
+              "${REG_MAIN}"|"${REG_HK}") return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          held=()
+          for d in */; do
+            d="${d%/}"
+            [ -f "./${d}/config.yaml" ] || continue
+            image="$(yaml_field image < "./${d}/config.yaml")"
+            version="$(yaml_field version < "./${d}/config.yaml")"
+            [ -n "${image}" ] && [ -n "${version}" ] || continue
+            mirrored "${image}" || continue
+
+            rc=0
+            verify_version "${image}" "${version}" "${d}" || rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              continue
+            fi
+            if [ "${rc}" -eq 2 ]; then
+              echo "::warning::${d}: could not verify ${image}:${version} against the registry, keeping the current version"
+              continue
+            fi
+
+            # definitive miss: walk the history for the newest version whose
+            # images are pullable and restore it. Each candidate is judged by
+            # its OWN config (arch lists grow over time: checking an older
+            # version against today's arch list would wrongly reject it)
+            restored=""
+            for sha in $(git log --format=%H -30 -- "${d}/config.yaml"); do
+              cand_cfg="${RUNNER_TEMP}/cand-config.yaml"
+              git show "${sha}:${d}/config.yaml" > "${cand_cfg}" 2>/dev/null || continue
+              cand_version="$(yaml_field version < "${cand_cfg}")"
+              cand_image="$(yaml_field image < "${cand_cfg}")"
+              [ -n "${cand_version}" ] && [ -n "${cand_image}" ] || continue
+              mirrored "${cand_image}" || continue
+              if [ "${cand_version}" = "${version}" ] && [ "${cand_image}" = "${image}" ]; then
+                continue
+              fi
+              if verify_version "${cand_image}" "${cand_version}" "${d}" "${cand_cfg}" >/dev/null 2>&1; then
+                restored="${sha}"
+                break
+              fi
+            done
+            if [ -n "${restored}" ]; then
+              rm -rf "./${d}"
+              git checkout "${restored}" -- "${d}"
+              echo "::warning::${d}: ${image}:${version} is not pullable, held back to $(git show "${restored}:${d}/config.yaml" | yaml_field version)"
+              held+=("${d}")
+            else
+              rm -rf "./${d}"
+              echo "::warning::${d}: ${image}:${version} is not pullable and no previous pullable version exists, omitting"
+              held+=("${d} (omitted)")
+            fi
+          done
+          echo "held back: ${held[*]:-none}"
 
       - name: Point .apps.yml images at TCR
         uses: jacobtomlinson/gha-find-replace@v3
