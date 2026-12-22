@@ -233,7 +233,7 @@ jobs:
           from tencentcloud.tcr.v20190924 import models, tcr_client
 
           KEEP = 40     # post-trim tag budget (newest versions first)
-          TRIGGER = 50  # only trim repositories holding more tags than this
+          TRIGGER = 70  # only trim repositories holding more tags than this
 
           # ha arch names as used in the per-arch tags (sync writes
           # <version>-<hassio arch>); map back to the bare version
