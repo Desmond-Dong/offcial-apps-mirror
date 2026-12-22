@@ -210,8 +210,10 @@ jobs:
       # TCR personal edition has a hard, non-adjustable quota of 100 tags
       # per repository. Daily dev/nightly tags accumulate until pushes start
       # failing with a bare 403 from the token service (ma-mirror/server
-      # since 12-15, esp-mirror/esphome-hassio since 12-18). Keep a rolling
-      # window of the newest versions per repository so pushes always fit.
+      # since 12-15, esp-mirror/esphome-hassio since 12-18). Trim policy:
+      # stable releases are what clients roll back to and are all kept;
+      # only the newest few rc/beta and dev/nightly versions survive each
+      # trim, so daily builds cannot crowd releases out of the quota.
       - name: Trim old tags (registry quota)
         env:
           TENCENT_SECRET_ID: ${{ secrets.TENCENT_SECRET_ID }}
@@ -232,8 +234,10 @@ jobs:
           from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
           from tencentcloud.tcr.v20190924 import models, tcr_client
 
-          KEEP = 40     # post-trim tag budget (newest versions first)
           TRIGGER = 70  # only trim repositories holding more tags than this
+          DEV_KEEP = 5  # newest dev/nightly versions kept; older dev deleted first
+          PRE_KEEP = 5  # newest rc/beta versions kept
+          HARD_CAP = 90 # never hold more tags than this (the quota is 100)
 
           # ha arch names as used in the per-arch tags (sync writes
           # <version>-<hassio arch>); map back to the bare version
@@ -291,21 +295,37 @@ jobs:
               if len(tags) <= TRIGGER:
                   print(f"{repo}: {len(tags)} tags, nothing to trim")
                   continue
-              # keep whole version groups (index tag + its per-arch tags
-              # together), newest first, until the tag budget is used up;
-              # at least the newest version is always kept
-              versions_desc = sorted({version_of(t) for t in tags}, key=version_key, reverse=True)
-              keep_versions = []
-              kept = 0
-              for ver in versions_desc:
-                  group = [t for t in tags if version_of(t) == ver]
-                  if keep_versions and kept + len(group) > KEEP:
+              # whole version groups move together (index tag + its per-arch
+              # tags): keep every stable release, plus the newest few
+              # pre-releases and dev builds; everything else - above all the
+              # old dev tags - is deleted
+              groups = {}
+              for t in tags:
+                  groups.setdefault(version_of(t), []).append(t)
+
+              def vclass(ver):
+                  if ".dev" in ver or "-dev" in ver:
+                      return "dev"
+                  if re.search(r"(?:rc|beta|b)\d+$", ver.lower()):
+                      return "pre"
+                  return "stable"
+
+              by_class = {"stable": [], "pre": [], "dev": []}
+              for ver in sorted(groups, key=version_key, reverse=True):
+                  by_class[vclass(ver)].append(ver)
+              keep_versions = set(by_class["stable"]) | set(by_class["pre"][:PRE_KEEP]) | set(by_class["dev"][:DEV_KEEP])
+              # safety valve: if even this exceeds the quota, retire the
+              # oldest stable releases until it fits again
+              kept_tags = sum(len(groups[v]) for v in keep_versions)
+              for ver in reversed(by_class["stable"]):
+                  if kept_tags <= HARD_CAP:
                       break
-                  keep_versions.append(ver)
-                  kept += len(group)
-              keep = {t for t in tags if version_of(t) in set(keep_versions)}
+                  kept_tags -= len(groups[ver])
+                  keep_versions.discard(ver)
+              kept_stable = sum(1 for v in by_class["stable"] if v in keep_versions)
+              keep = {t for t in tags if version_of(t) in keep_versions}
               drop = sorted(t for t in tags if t not in keep)
-              print(f"{repo}: {len(tags)} tags, keeping {len(keep)} of {len(keep_versions)} versions, deleting {len(drop)}")
+              print(f"{repo}: {len(tags)} tags, keeping {len(keep)} ({kept_stable} stable, {min(len(by_class['pre']), PRE_KEEP)} pre, {min(len(by_class['dev']), DEV_KEEP)} dev), deleting {len(drop)}")
               for tag in drop:
                   req = models.DeleteImagePersonalRequest()
                   req.RepoName = repo
